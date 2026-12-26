@@ -127,6 +127,45 @@ public sealed class ApiTests
         Assert.Single(Directory.GetFiles(app.ErrorDirectory, "*.txt", SearchOption.AllDirectories));
     }
 
+    [Fact]
+    public async Task StreamingChatReturnsMultipleChunks()
+    {
+        await using var app = new ApiFactory();
+        using var client = app.CreateClient();
+        var response = await client.PostAsJsonAsync("/api/ollama/chat", new { messages = new[] { new { role = "user", content = "hello" } }, stream = true });
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal("application/x-ndjson", response.Content.Headers.ContentType!.MediaType);
+        var lines = (await response.Content.ReadAsStringAsync()).Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        Assert.Equal(2, lines.Length);
+        var first = JsonSerializer.Deserialize<JsonElement>(lines[0]);
+        var last = JsonSerializer.Deserialize<JsonElement>(lines[1]);
+        Assert.Equal("chat", first.GetProperty("message").GetProperty("content").GetString());
+        Assert.False(first.GetProperty("done").GetBoolean());
+        Assert.Equal(" back", last.GetProperty("message").GetProperty("content").GetString());
+        Assert.True(last.GetProperty("done").GetBoolean());
+        Assert.False(Directory.Exists(app.ErrorDirectory));
+    }
+
+    [Theory]
+    [InlineData("chat-interrupted", "stream_interrupted")]
+    [InlineData("chat-malformed", "invalid_ollama_response")]
+    [InlineData("chat-invalid", "invalid_ollama_response")]
+    public async Task StreamingChatErrorsAreTerminalAndLoggedOnce(string mode, string code)
+    {
+        await using var app = new ApiFactory(mode);
+        using var client = app.CreateClient();
+        var response = await client.PostAsJsonAsync("/api/ollama/chat", new { messages = new[] { new { role = "user", content = "hello" } }, stream = true });
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal("application/x-ndjson", response.Content.Headers.ContentType!.MediaType);
+        var lines = (await response.Content.ReadAsStringAsync()).Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        Assert.Equal(2, lines.Length);
+        Assert.Equal("chat", JsonSerializer.Deserialize<JsonElement>(lines[0]).GetProperty("message").GetProperty("content").GetString());
+        var error = JsonSerializer.Deserialize<JsonElement>(lines[1]);
+        Assert.Equal(code, error.GetProperty("code").GetString());
+        var file = Assert.Single(Directory.GetFiles(app.ErrorDirectory, "*.txt", SearchOption.AllDirectories));
+        Assert.Contains(error.GetProperty("errorId").GetString()!, Path.GetFileName(file));
+    }
+
     private sealed class ApiFactory(string mode = "normal") : WebApplicationFactory<Program>
     {
         public string ErrorDirectory { get; } = Path.Combine(Path.GetTempPath(), "ollama-api-" + Guid.NewGuid().ToString("N"));
@@ -163,6 +202,13 @@ public sealed class ApiTests
                 "/api/version" => "{\"version\":\"0.1\"}",
                 "/api/show" when mode == "no-vision" => "{\"capabilities\":[\"completion\"]}",
                 "/api/show" => "{\"capabilities\":[\"vision\"]}",
+                "/api/chat" when body.Contains("\"stream\":true") => "{\"message\":{\"content\":\"chat\"},\"done\":false}\n" + (mode switch
+                {
+                    "chat-interrupted" => "",
+                    "chat-malformed" => "{",
+                    "chat-invalid" => "{\"message\":{\"content\":42},\"done\":true}\n",
+                    _ => "{\"message\":{\"content\":\" back\"},\"done\":true}\n"
+                }),
                 "/api/chat" => "{\"message\":{\"role\":\"assistant\",\"content\":\"chat back\"},\"done\":true}",
                 "/api/generate" when mode == "interrupted" => "{\"response\":\"hello\",\"done\":false}\n",
                 "/api/generate" when body.Contains("\"stream\":true") => "{\"response\":\"hello\",\"done\":false}\n{\"response\":\" back\",\"done\":true}\n",

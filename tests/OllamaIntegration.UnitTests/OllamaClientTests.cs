@@ -120,6 +120,40 @@ public sealed class OllamaClientTests
         Assert.Equal("stream_interrupted", error.Code);
     }
 
+    [Fact]
+    public async Task StreamsChatChunksUntilDone()
+    {
+        var client = Client(async (request, _) =>
+        {
+            Assert.Equal("/api/chat", request.RequestUri!.AbsolutePath);
+            var body = await request.Content!.ReadAsStringAsync();
+            Assert.Contains("\"stream\":true", body);
+            Assert.Contains("\"role\":\"user\"", body);
+            return Response("{\"message\":{\"content\":\"one\"},\"done\":false}\n{\"message\":{\"content\":\"two\"},\"done\":true}\n");
+        });
+        var chunks = new List<string?>();
+        await foreach (var chunk in client.StreamChatAsync(new("m", [new("user", "hi")], true, null, null), default))
+            chunks.Add(chunk.GetProperty("message").GetProperty("content").GetString());
+        Assert.Equal(new[] { "one", "two" }, chunks);
+    }
+
+    [Theory]
+    [InlineData("", "stream_interrupted")]
+    [InlineData("{", "invalid_ollama_response")]
+    [InlineData("{\"message\":{\"content\":42},\"done\":true}", "invalid_ollama_response")]
+    public async Task DetectsInterruptedAndMalformedChatStreams(string ending, string code)
+    {
+        var client = Client((_, _) => Task.FromResult(Response("{\"message\":{\"content\":\"one\"},\"done\":false}\n" + ending)));
+        var chunks = new List<string?>();
+        var error = await Assert.ThrowsAsync<ApiException>(async () =>
+        {
+            await foreach (var chunk in client.StreamChatAsync(new("m", [new("user", "hi")], true, null, null), default))
+                chunks.Add(chunk.GetProperty("message").GetProperty("content").GetString());
+        });
+        Assert.Equal(new[] { "one" }, chunks);
+        Assert.Equal(code, error.Code);
+    }
+
     private static HttpResponseMessage Response(string content) => new(HttpStatusCode.OK) { Content = new StringContent(content) };
     private sealed class Handler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send) : HttpMessageHandler
     {

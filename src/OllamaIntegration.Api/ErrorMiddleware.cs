@@ -10,7 +10,12 @@ public sealed class ErrorMiddleware(RequestDelegate next)
 {
     public async Task InvokeAsync(HttpContext context, IExceptionFileLogger fileLogger)
     {
-        try { await next(context); }
+        try
+        {
+            await next(context);
+            if (!context.Response.HasStarted && context.Response.StatusCode is 413 or 415)
+                throw new BadHttpRequestException("Invalid request payload.", context.Response.StatusCode);
+        }
         catch (Exception ex)
         {
             var operation = context.GetEndpoint()?.DisplayName ?? "request";
@@ -22,7 +27,13 @@ public sealed class ErrorMiddleware(RequestDelegate next)
             if (context.RequestAborted.IsCancellationRequested) return;
             var api = ex as ApiException;
             var status = api?.StatusCode ?? (ex is BadHttpRequestException bad ? bad.StatusCode : 500);
-            var message = api?.Message ?? (status == 400 ? "Invalid request payload." : "An unexpected error occurred.");
+            var message = api?.Message ?? status switch
+            {
+                400 => "Invalid request payload.",
+                413 => "The request payload is too large. Reduce its size and try again.",
+                415 => "Unsupported content type. Send the request as application/json.",
+                _ => "An unexpected error occurred."
+            };
             var error = new ErrorResponse(false, errorId, api?.Code ?? "request_error", message, DateTimeOffset.Now);
             if (context.Response.HasStarted)
             {

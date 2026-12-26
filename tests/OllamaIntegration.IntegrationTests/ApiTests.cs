@@ -2,10 +2,12 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using OllamaIntegration.Api;
 using OllamaIntegration.Infrastructure;
 
 namespace OllamaIntegration.IntegrationTests;
@@ -62,6 +64,32 @@ public sealed class ApiTests
         Assert.Single(Directory.GetFiles(app.ErrorDirectory, "*.txt", SearchOption.AllDirectories));
     }
 
+    [Fact]
+    public async Task UnsupportedContentTypeExplainsHowToFixRequest()
+    {
+        await using var app = new ApiFactory();
+        using var client = app.CreateClient();
+        var response = await client.PostAsync("/api/ollama/generate", new StringContent("hello", Encoding.UTF8, "text/plain"));
+        Assert.Equal(HttpStatusCode.UnsupportedMediaType, response.StatusCode);
+        Assert.Contains("application/json", (await response.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("message").GetString());
+    }
+
+    [Theory]
+    [InlineData(413, "too large")]
+    [InlineData(415, "application/json")]
+    public async Task PayloadErrorsHaveSafeStatusSpecificMessages(int status, string expected)
+    {
+        var context = new DefaultHttpContext();
+        context.Response.Body = new MemoryStream();
+        var middleware = new ErrorMiddleware(_ => throw new BadHttpRequestException("private details", status));
+        await middleware.InvokeAsync(context, new TestErrorLogger());
+        context.Response.Body.Position = 0;
+        var error = await JsonSerializer.DeserializeAsync<JsonElement>(context.Response.Body);
+        Assert.Equal(status, context.Response.StatusCode);
+        Assert.Contains(expected, error.GetProperty("message").GetString());
+        Assert.DoesNotContain("private details", error.GetProperty("message").GetString());
+    }
+
     [Theory]
     [InlineData("unavailable", HttpStatusCode.ServiceUnavailable, "ollama_unavailable")]
     [InlineData("malformed", HttpStatusCode.BadGateway, "invalid_ollama_response")]
@@ -113,6 +141,11 @@ public sealed class ApiTests
             await base.DisposeAsync();
             if (Directory.Exists(ErrorDirectory)) Directory.Delete(ErrorDirectory, true);
         }
+    }
+
+    private sealed class TestErrorLogger : IExceptionFileLogger
+    {
+        public Task<string> LogAsync(Exception exception, ErrorContext context, CancellationToken cancellationToken = default) => Task.FromResult("test-id");
     }
 
     private sealed class MockHandler(string mode) : HttpMessageHandler

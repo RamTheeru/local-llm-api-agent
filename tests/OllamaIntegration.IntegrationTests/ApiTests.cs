@@ -1,0 +1,142 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text;
+using System.Text.Json;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using OllamaIntegration.Infrastructure;
+
+namespace OllamaIntegration.IntegrationTests;
+
+public sealed class ApiTests
+{
+    [Fact]
+    public async Task CompletePipelineSupportsDiscoveryGenerationChatAndVision()
+    {
+        await using var app = new ApiFactory();
+        using var client = app.CreateClient();
+        var swagger = await client.GetAsync("/swagger/v1/swagger.json");
+        Assert.Equal(HttpStatusCode.OK, swagger.StatusCode);
+        var health = await client.GetFromJsonAsync<JsonElement>("/api/ollama/health");
+        Assert.True(health.GetProperty("available").GetBoolean());
+        Assert.Equal("0.1", health.GetProperty("version").GetString());
+        Assert.Equal("sample:latest", (await client.GetFromJsonAsync<JsonElement>("/api/ollama/models"))[0].GetProperty("name").GetString());
+        Assert.Equal("vision", (await client.GetFromJsonAsync<JsonElement>("/api/ollama/models/sample"))!.GetProperty("capabilities")[0].GetString());
+        var generated = await client.PostAsJsonAsync("/api/ollama/generate", new { prompt = "hello" });
+        Assert.Equal("hello back", (await generated.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("response").GetString());
+        var chat = await client.PostAsJsonAsync("/api/ollama/chat", new { messages = new[] { new { role = "user", content = "hello" } } });
+        Assert.Equal("chat back", (await chat.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("message").GetProperty("content").GetString());
+        var image = Convert.ToBase64String(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 });
+        var vision = await client.PostAsJsonAsync("/api/ollama/vision", new { prompt = "describe", imageBase64 = image });
+        Assert.Equal(HttpStatusCode.OK, vision.StatusCode);
+        var streaming = await client.PostAsJsonAsync("/api/ollama/generate", new { prompt = "hello", stream = true });
+        Assert.Equal("application/x-ndjson", streaming.Content.Headers.ContentType!.MediaType);
+        Assert.Contains("\"done\":true", await streaming.Content.ReadAsStringAsync());
+    }
+
+    [Fact]
+    public async Task ErrorsAreCorrelatedWithExactlyOneFileAndDoNotLeakDetails()
+    {
+        await using var app = new ApiFactory();
+        using var client = app.CreateClient();
+        var response = await client.PostAsJsonAsync("/api/ollama/generate", new { prompt = "secret", model = "missing" });
+        Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+        var error = await response.Content.ReadFromJsonAsync<JsonElement>();
+        var id = error.GetProperty("errorId").GetString();
+        var file = Assert.Single(Directory.GetFiles(app.ErrorDirectory, "*.txt", SearchOption.AllDirectories));
+        Assert.Contains(id!, Path.GetFileName(file));
+        Assert.DoesNotContain("secret", await File.ReadAllTextAsync(file));
+        Assert.DoesNotContain("stack", await response.Content.ReadAsStringAsync(), StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task InvalidJsonProducesStructuredErrorAndLog()
+    {
+        await using var app = new ApiFactory();
+        using var client = app.CreateClient();
+        var response = await client.PostAsync("/api/ollama/generate", new StringContent("{", Encoding.UTF8, "application/json"));
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.True((await response.Content.ReadFromJsonAsync<JsonElement>()).TryGetProperty("errorId", out _));
+        Assert.Single(Directory.GetFiles(app.ErrorDirectory, "*.txt", SearchOption.AllDirectories));
+    }
+
+    [Theory]
+    [InlineData("unavailable", HttpStatusCode.ServiceUnavailable, "ollama_unavailable")]
+    [InlineData("malformed", HttpStatusCode.BadGateway, "invalid_ollama_response")]
+    [InlineData("server-error", HttpStatusCode.BadGateway, "ollama_http_error")]
+    public async Task UpstreamFailuresAreLoggedAndMapped(string mode, HttpStatusCode status, string code)
+    {
+        await using var app = new ApiFactory(mode);
+        using var client = app.CreateClient();
+        var response = await client.GetAsync("/api/ollama/health");
+        Assert.Equal(status, response.StatusCode);
+        Assert.Equal(code, (await response.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("code").GetString());
+        Assert.Single(Directory.GetFiles(app.ErrorDirectory, "*.txt", SearchOption.AllDirectories));
+    }
+
+    [Fact]
+    public async Task UnsupportedVisionIsRejected()
+    {
+        await using var app = new ApiFactory("no-vision");
+        using var client = app.CreateClient();
+        var image = Convert.ToBase64String(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 });
+        var response = await client.PostAsJsonAsync("/api/ollama/vision", new { prompt = "describe", imageBase64 = image });
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, response.StatusCode);
+        Assert.Equal("unsupported_capability", (await response.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("code").GetString());
+    }
+
+    [Fact]
+    public async Task InterruptedStreamReturnsTerminalErrorAndLogsOnce()
+    {
+        await using var app = new ApiFactory("interrupted");
+        using var client = app.CreateClient();
+        var response = await client.PostAsJsonAsync("/api/ollama/generate", new { prompt = "hello", stream = true });
+        var lines = (await response.Content.ReadAsStringAsync()).Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        Assert.Equal(2, lines.Length);
+        Assert.Equal("stream_interrupted", JsonDocument.Parse(lines[1]).RootElement.GetProperty("code").GetString());
+        Assert.Single(Directory.GetFiles(app.ErrorDirectory, "*.txt", SearchOption.AllDirectories));
+    }
+
+    private sealed class ApiFactory(string mode = "normal") : WebApplicationFactory<Program>
+    {
+        public string ErrorDirectory { get; } = Path.Combine(Path.GetTempPath(), "ollama-api-" + Guid.NewGuid().ToString("N"));
+        protected override void ConfigureWebHost(IWebHostBuilder builder)
+        {
+            builder.UseEnvironment("Testing");
+            builder.ConfigureAppConfiguration((_, config) => config.AddInMemoryCollection(new Dictionary<string, string?> { ["Ollama:ErrorDirectory"] = ErrorDirectory }));
+            builder.ConfigureServices(services => services.AddHttpClient<OllamaClient>().ConfigurePrimaryHttpMessageHandler(() => new MockHandler(mode)));
+        }
+        public override async ValueTask DisposeAsync()
+        {
+            await base.DisposeAsync();
+            if (Directory.Exists(ErrorDirectory)) Directory.Delete(ErrorDirectory, true);
+        }
+    }
+
+    private sealed class MockHandler(string mode) : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            var body = request.Content is null ? "" : await request.Content.ReadAsStringAsync(cancellationToken);
+            if (mode == "unavailable") throw new HttpRequestException("private diagnostic");
+            if (mode == "malformed") return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{") };
+            if (mode == "server-error") return new HttpResponseMessage(HttpStatusCode.InternalServerError);
+            var result = path switch
+            {
+                "/api/tags" => "{\"models\":[{\"name\":\"sample:latest\"}]}",
+                "/api/version" => "{\"version\":\"0.1\"}",
+                "/api/show" when mode == "no-vision" => "{\"capabilities\":[\"completion\"]}",
+                "/api/show" => "{\"capabilities\":[\"vision\"]}",
+                "/api/chat" => "{\"message\":{\"role\":\"assistant\",\"content\":\"chat back\"},\"done\":true}",
+                "/api/generate" when mode == "interrupted" => "{\"response\":\"hello\",\"done\":false}\n",
+                "/api/generate" when body.Contains("\"stream\":true") => "{\"response\":\"hello\",\"done\":false}\n{\"response\":\" back\",\"done\":true}\n",
+                "/api/generate" => "{\"response\":\"hello back\",\"done\":true}",
+                _ => throw new InvalidOperationException("Unexpected path")
+            };
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(result) };
+        }
+    }
+}

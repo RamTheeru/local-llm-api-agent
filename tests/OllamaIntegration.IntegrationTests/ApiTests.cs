@@ -4,8 +4,10 @@ using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.AspNetCore.Cors.Infrastructure;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
 using OllamaIntegration.Infrastructure;
 
 namespace OllamaIntegration.IntegrationTests;
@@ -88,6 +90,34 @@ public sealed class ApiTests
     }
 
     [Fact]
+    public async Task CorsAllowsConfiguredOriginAndAnswersPreflight()
+    {
+        await using var app = new ApiFactory();
+        using var client = app.CreateClient();
+        Assert.Contains(ApiFactory.FrontendOrigin, app.Services.GetRequiredService<IOptions<CorsOptions>>().Value.GetPolicy("Frontend")!.Origins);
+        using var request = new HttpRequestMessage(HttpMethod.Options, "/api/ollama/health");
+        request.Headers.Add("Origin", ApiFactory.FrontendOrigin);
+        request.Headers.Add("Access-Control-Request-Method", "GET");
+        var response = await client.SendAsync(request);
+        Assert.Equal(HttpStatusCode.NoContent, response.StatusCode);
+        Assert.True(response.Headers.TryGetValues("Access-Control-Allow-Origin", out var origins), response.Headers.ToString());
+        Assert.Equal(ApiFactory.FrontendOrigin, Assert.Single(origins!));
+        Assert.True(response.Headers.TryGetValues("Access-Control-Allow-Methods", out var methods), response.Headers.ToString());
+        Assert.Contains("GET", string.Join(",", methods!));
+    }
+
+    [Fact]
+    public async Task CorsDoesNotAllowUnconfiguredOrigins()
+    {
+        await using var app = new ApiFactory();
+        using var client = app.CreateClient();
+        using var request = new HttpRequestMessage(HttpMethod.Get, "/api/ollama/health");
+        request.Headers.Add("Origin", "https://untrusted.example");
+        var response = await client.SendAsync(request);
+        Assert.False(response.Headers.Contains("Access-Control-Allow-Origin"));
+    }
+
+    [Fact]
     public async Task InterruptedStreamReturnsTerminalErrorAndLogsOnce()
     {
         await using var app = new ApiFactory("interrupted");
@@ -101,12 +131,22 @@ public sealed class ApiTests
 
     private sealed class ApiFactory(string mode = "normal") : WebApplicationFactory<Program>
     {
+        public const string FrontendOrigin = "https://frontend.example";
         public string ErrorDirectory { get; } = Path.Combine(Path.GetTempPath(), "ollama-api-" + Guid.NewGuid().ToString("N"));
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
             builder.UseEnvironment("Testing");
-            builder.ConfigureAppConfiguration((_, config) => config.AddInMemoryCollection(new Dictionary<string, string?> { ["Ollama:ErrorDirectory"] = ErrorDirectory }));
-            builder.ConfigureServices(services => services.AddHttpClient<OllamaClient>().ConfigurePrimaryHttpMessageHandler(() => new MockHandler(mode)));
+            builder.ConfigureAppConfiguration((_, config) => config.AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Ollama:ErrorDirectory"] = ErrorDirectory,
+                ["Cors:AllowedOrigins:0"] = FrontendOrigin
+            }));
+            builder.ConfigureServices(services =>
+            {
+                services.Configure<CorsOptions>(options => options.AddPolicy("Frontend", policy =>
+                    policy.WithOrigins(FrontendOrigin).AllowAnyHeader().AllowAnyMethod()));
+                services.AddHttpClient<OllamaClient>().ConfigurePrimaryHttpMessageHandler(() => new MockHandler(mode));
+            });
         }
         public override async ValueTask DisposeAsync()
         {

@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Cors.Infrastructure;
 using OllamaIntegration.Api;
 using OllamaIntegration.Application;
 using OllamaIntegration.Infrastructure;
@@ -9,16 +10,29 @@ var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddOllamaIntegration(builder.Configuration);
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen();
+var allowedOrigins = builder.Configuration.GetSection("Cors:AllowedOrigins").Get<string[]>() ?? [];
+if (allowedOrigins.Any(origin =>
+        !Uri.TryCreate(origin, UriKind.Absolute, out var uri) ||
+        (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps) ||
+        uri.AbsolutePath != "/" || !string.IsNullOrEmpty(uri.Query) || !string.IsNullOrEmpty(uri.Fragment)))
+{
+    throw new InvalidOperationException("Cors:AllowedOrigins must contain only absolute HTTP(S) origins without paths, queries, or fragments.");
+}
+builder.Services.AddCors(options => options.AddPolicy("Frontend", policy =>
+    policy.WithOrigins(allowedOrigins).AllowAnyHeader().AllowAnyMethod()));
 builder.Services.Configure<RouteHandlerOptions>(options => options.ThrowOnBadRequest = true);
 builder.Services.ConfigureHttpJsonOptions(options => options.SerializerOptions.PropertyNameCaseInsensitive = true);
 builder.Services.Configure<FormOptions>(options => options.MultipartBodyLengthLimit = 140 * 1024 * 1024);
 builder.WebHost.ConfigureKestrel(options => options.Limits.MaxRequestBodySize = 140 * 1024 * 1024);
 var app = builder.Build();
+app.UseRouting();
+app.UseCors("Frontend");
 app.UseMiddleware<ErrorMiddleware>();
 app.UseSwagger();
 app.UseSwaggerUI();
 
 var api = app.MapGroup("/api/ollama")
+    .RequireCors("Frontend")
     .WithMetadata(new ProducesResponseTypeAttribute(typeof(ErrorResponse), 400),
         new ProducesResponseTypeAttribute(typeof(ErrorResponse), 404),
         new ProducesResponseTypeAttribute(typeof(ErrorResponse), 422),

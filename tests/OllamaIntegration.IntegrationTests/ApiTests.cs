@@ -2,11 +2,13 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.Cors.Infrastructure;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using OllamaIntegration.Api;
 using Microsoft.Extensions.Options;
 using OllamaIntegration.Infrastructure;
 
@@ -62,6 +64,32 @@ public sealed class ApiTests
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
         Assert.True((await response.Content.ReadFromJsonAsync<JsonElement>()).TryGetProperty("errorId", out _));
         Assert.Single(Directory.GetFiles(app.ErrorDirectory, "*.txt", SearchOption.AllDirectories));
+    }
+
+    [Fact]
+    public async Task UnsupportedContentTypeExplainsHowToFixRequest()
+    {
+        await using var app = new ApiFactory();
+        using var client = app.CreateClient();
+        var response = await client.PostAsync("/api/ollama/generate", new StringContent("hello", Encoding.UTF8, "text/plain"));
+        Assert.Equal(HttpStatusCode.UnsupportedMediaType, response.StatusCode);
+        Assert.Contains("application/json", (await response.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("message").GetString());
+    }
+
+    [Theory]
+    [InlineData(413, "too large")]
+    [InlineData(415, "application/json")]
+    public async Task PayloadErrorsHaveSafeStatusSpecificMessages(int status, string expected)
+    {
+        var context = new DefaultHttpContext();
+        context.Response.Body = new MemoryStream();
+        var middleware = new ErrorMiddleware(_ => throw new BadHttpRequestException("private details", status));
+        await middleware.InvokeAsync(context, new TestErrorLogger());
+        context.Response.Body.Position = 0;
+        var error = await JsonSerializer.DeserializeAsync<JsonElement>(context.Response.Body);
+        Assert.Equal(status, context.Response.StatusCode);
+        Assert.Contains(expected, error.GetProperty("message").GetString());
+        Assert.DoesNotContain("private details", error.GetProperty("message").GetString());
     }
 
     [Theory]
@@ -129,6 +157,45 @@ public sealed class ApiTests
         Assert.Single(Directory.GetFiles(app.ErrorDirectory, "*.txt", SearchOption.AllDirectories));
     }
 
+    [Fact]
+    public async Task StreamingChatReturnsMultipleChunks()
+    {
+        await using var app = new ApiFactory();
+        using var client = app.CreateClient();
+        var response = await client.PostAsJsonAsync("/api/ollama/chat", new { messages = new[] { new { role = "user", content = "hello" } }, stream = true });
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal("application/x-ndjson", response.Content.Headers.ContentType!.MediaType);
+        var lines = (await response.Content.ReadAsStringAsync()).Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        Assert.Equal(2, lines.Length);
+        var first = JsonSerializer.Deserialize<JsonElement>(lines[0]);
+        var last = JsonSerializer.Deserialize<JsonElement>(lines[1]);
+        Assert.Equal("chat", first.GetProperty("message").GetProperty("content").GetString());
+        Assert.False(first.GetProperty("done").GetBoolean());
+        Assert.Equal(" back", last.GetProperty("message").GetProperty("content").GetString());
+        Assert.True(last.GetProperty("done").GetBoolean());
+        Assert.False(Directory.Exists(app.ErrorDirectory));
+    }
+
+    [Theory]
+    [InlineData("chat-interrupted", "stream_interrupted")]
+    [InlineData("chat-malformed", "invalid_ollama_response")]
+    [InlineData("chat-invalid", "invalid_ollama_response")]
+    public async Task StreamingChatErrorsAreTerminalAndLoggedOnce(string mode, string code)
+    {
+        await using var app = new ApiFactory(mode);
+        using var client = app.CreateClient();
+        var response = await client.PostAsJsonAsync("/api/ollama/chat", new { messages = new[] { new { role = "user", content = "hello" } }, stream = true });
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal("application/x-ndjson", response.Content.Headers.ContentType!.MediaType);
+        var lines = (await response.Content.ReadAsStringAsync()).Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        Assert.Equal(2, lines.Length);
+        Assert.Equal("chat", JsonSerializer.Deserialize<JsonElement>(lines[0]).GetProperty("message").GetProperty("content").GetString());
+        var error = JsonSerializer.Deserialize<JsonElement>(lines[1]);
+        Assert.Equal(code, error.GetProperty("code").GetString());
+        var file = Assert.Single(Directory.GetFiles(app.ErrorDirectory, "*.txt", SearchOption.AllDirectories));
+        Assert.Contains(error.GetProperty("errorId").GetString()!, Path.GetFileName(file));
+    }
+
     private sealed class ApiFactory(string mode = "normal") : WebApplicationFactory<Program>
     {
         public const string FrontendOrigin = "https://frontend.example";
@@ -155,6 +222,11 @@ public sealed class ApiTests
         }
     }
 
+    private sealed class TestErrorLogger : IExceptionFileLogger
+    {
+        public Task<string> LogAsync(Exception exception, ErrorContext context, CancellationToken cancellationToken = default) => Task.FromResult("test-id");
+    }
+
     private sealed class MockHandler(string mode) : HttpMessageHandler
     {
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
@@ -170,6 +242,13 @@ public sealed class ApiTests
                 "/api/version" => "{\"version\":\"0.1\"}",
                 "/api/show" when mode == "no-vision" => "{\"capabilities\":[\"completion\"]}",
                 "/api/show" => "{\"capabilities\":[\"vision\"]}",
+                "/api/chat" when body.Contains("\"stream\":true") => "{\"message\":{\"content\":\"chat\"},\"done\":false}\n" + (mode switch
+                {
+                    "chat-interrupted" => "",
+                    "chat-malformed" => "{",
+                    "chat-invalid" => "{\"message\":{\"content\":42},\"done\":true}\n",
+                    _ => "{\"message\":{\"content\":\" back\"},\"done\":true}\n"
+                }),
                 "/api/chat" => "{\"message\":{\"role\":\"assistant\",\"content\":\"chat back\"},\"done\":true}",
                 "/api/generate" when mode == "interrupted" => "{\"response\":\"hello\",\"done\":false}\n",
                 "/api/generate" when body.Contains("\"stream\":true") => "{\"response\":\"hello\",\"done\":false}\n{\"response\":\" back\",\"done\":true}\n",

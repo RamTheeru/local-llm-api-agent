@@ -44,7 +44,7 @@ public sealed class ModelService(IModelDiscovery discovery, IModelProvider provi
         ValidateFormat(null, null, request.Stream);
         if (string.IsNullOrWhiteSpace(request.ImageBase64))
             throw Invalid("An image encoded as Base64 is required.");
-        if (request.ImageBase64.Length > ((policy.MaximumImageBytes + 2L) / 3L) * 4L)
+        if (request.ImageBase64.LongCount(c => c is not (' ' or '\t' or '\r' or '\n')) > ((policy.MaximumImageBytes + 2L) / 3L) * 4L)
             throw new ApiException(413, "image_too_large", "The image exceeds the configured size limit.");
         byte[] image;
         try { image = Convert.FromBase64String(request.ImageBase64); }
@@ -72,7 +72,7 @@ public sealed class ModelService(IModelDiscovery discovery, IModelProvider provi
             return models.OrderBy(m => m.Name, StringComparer.Ordinal).FirstOrDefault()?.Name
                 ?? throw new ApiException(404, "model_not_found", "No Ollama models are available. Pull a model first.");
         return models.FirstOrDefault(m => string.Equals(m.Name, name, StringComparison.OrdinalIgnoreCase)
-            || (!name.Contains(':') && string.Equals(m.Name, name + ":latest", StringComparison.OrdinalIgnoreCase)))?.Name
+            || (name.LastIndexOf(':') < name.LastIndexOf('/') + 1 && string.Equals(m.Name, name + ":latest", StringComparison.OrdinalIgnoreCase)))?.Name
             ?? throw new ApiException(404, "model_not_found", "The requested model is not available.");
     }
 

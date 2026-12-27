@@ -29,6 +29,16 @@ Open `http://localhost:5000/swagger` for OpenAPI and interactive requests. Tests
 
 Configure `src/OllamaIntegration.Api/appsettings.json` or standard ASP.NET Core environment variables (for example `Ollama__BaseUrl=http://localhost:11434`).
 
+For browser clients, configure an exact CORS allowlist for the frontend's **origin** (scheme, hostname and optional port only; no path or trailing route). Example:
+
+```json
+"Cors": {
+  "AllowedOrigins": ["https://your-frontend.example"]
+}
+```
+
+In deployment environments this can be set with `Cors__AllowedOrigins__0=https://your-frontend.example`. Add each trusted frontend origin as its own entry. Do not use `*` as a workaround; the API intentionally does not allow every website. CORS is not authentication and does not protect the API from non-browser clients. If a browser uses a temporary preview hostname, update the deployment configuration whenever that hostname changes.
+
 | Key | Default | Description |
 | --- | --- | --- |
 | `Ollama:BaseUrl` | `http://localhost:11434` | Absolute HTTP(S) URL; credentials, query and fragment are rejected. |

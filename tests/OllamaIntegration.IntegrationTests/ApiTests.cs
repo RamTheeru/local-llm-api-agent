@@ -35,6 +35,9 @@ public sealed class ApiTests
         var image = Convert.ToBase64String(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 });
         var vision = await client.PostAsJsonAsync("/api/ollama/vision", new { prompt = "describe", imageBase64 = image });
         Assert.Equal(HttpStatusCode.OK, vision.StatusCode);
+        var jpeg = Convert.ToBase64String(new byte[] { 255, 216, 255, 217 });
+        var jpegVision = await client.PostAsJsonAsync("/api/ollama/vision", new { prompt = "describe", imageBase64 = jpeg });
+        Assert.Equal(HttpStatusCode.OK, jpegVision.StatusCode);
         var streaming = await client.PostAsJsonAsync("/api/ollama/generate", new { prompt = "hello", stream = true });
         Assert.Equal("application/x-ndjson", streaming.Content.Headers.ContentType!.MediaType);
         Assert.Contains("\"done\":true", await streaming.Content.ReadAsStringAsync());

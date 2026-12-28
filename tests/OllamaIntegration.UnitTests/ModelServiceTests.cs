@@ -42,6 +42,15 @@ public sealed class ModelServiceTests
     }
 
     [Fact]
+    public async Task VisionAcceptsJpegImages()
+    {
+        var jpeg = Convert.ToBase64String(new byte[] { 255, 216, 255, 217 });
+        var input = await Create().PrepareVisionAsync(new("describe", jpeg, null), default);
+
+        Assert.Equal(jpeg, Assert.Single(input.Images!));
+    }
+
+    [Fact]
     public async Task AcceptsWrappedBase64AtSizeLimitAndRejectsOversizedImages()
     {
         var image = new byte[] { 137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 0, 0, 0, 0, 0 };
